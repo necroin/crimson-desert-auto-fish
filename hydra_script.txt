@@ -1,0 +1,128 @@
+import ghidra.app.script.GhidraScript;
+import ghidra.app.decompiler.DecompInterface;
+import ghidra.app.decompiler.DecompileResults;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.symbol.Reference;
+import java.io.File;
+import java.io.FileWriter;
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public class DumpFishingUpdate extends GhidraScript {
+
+    private Address findAsciiString(String text) {
+        byte[] needle = (text + "\0").getBytes(StandardCharsets.US_ASCII);
+        for (MemoryBlock block : currentProgram.getMemory().getBlocks()) {
+            if (!block.isInitialized()) continue;
+            Address found = currentProgram.getMemory().findBytes(
+                block.getStart(), block.getEnd(), needle, null, true, monitor
+            );
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private void dumpFunction(DecompInterface ifc, PrintWriter out, String label, Function f) {
+        out.println("\n==================== " + label + " ====================");
+        if (f == null) {
+            out.println("Function is NULL");
+            return;
+        }
+        long base = currentProgram.getImageBase().getOffset();
+        long entry = f.getEntryPoint().getOffset();
+        out.printf("Name: %s | VA: 0x%X | RVA: 0x%X%n", f.getName(), entry, entry - base);
+        DecompileResults res = ifc.decompileFunction(f, 45, monitor);
+        if (res != null && res.getDecompiledFunction() != null) {
+            out.println(res.getDecompiledFunction().getC());
+        } else {
+            out.println("Decompilation failed.");
+        }
+    }
+
+    @Override
+    public void run() throws Exception {
+        String outPath = System.getProperty("user.home") + File.separator + "Desktop" + File.separator + "fishing_update_dump.txt";
+        PrintWriter out = new PrintWriter(new FileWriter(outPath));
+        DecompInterface ifc = new DecompInterface();
+        ifc.openProgram(currentProgram);
+
+        long base = currentProgram.getImageBase().getOffset();
+        out.printf("ImageBase: 0x%X%n%n", base);
+
+        Map<String, String> markers = new LinkedHashMap<>();
+        markers.put("HOOK_SET",      "::pa::gameClientScript::getContextType_FISHING_HOOK_SET");
+        markers.put("CATCH_ING",     "::pa::gameClientScript::getContextType_FISHING_CATCH_ING");
+        markers.put("GET_START",     "::pa::gameClientScript::getContextType_FISHING_GET_START");
+        markers.put("CONTROL_WAIT",  "::pa::gameClientScript::getContextType_FISHING_LURE_CONTROL_WAIT");
+        markers.put("CANCEL",        "::pa::gameClientScript::getContextType_FISHING_CANCEL");
+        markers.put("CHECK_SUCCESS", "::pa::gameClientScript::ScriptCondition_CheckSuccessCatchByFishing");
+        markers.put("CHECK_RESULT",  "::pa::gameClientScript::ScriptCondition_CheckFishingResult");
+        markers.put("REEL_PRESS",    "FishingReelPress");
+        markers.put("REEL_ROLL",     "FishingReelRoll");
+
+        Map<String, Function> foundFuncs = new LinkedHashMap<>();
+
+        out.println("=== 1. STRING MARKERS & REGISTRATION DISASSEMBLY ===");
+        for (Map.Entry<String, String> entry : markers.entrySet()) {
+            String key = entry.getKey();
+            String str = entry.getValue();
+            Address sAddr = findAsciiString(str);
+            out.println("\n[" + key + "] \"" + str + "\" -> " + (sAddr != null ? sAddr : "NOT FOUND"));
+            if (sAddr == null) continue;
+
+            for (Reference r : getReferencesTo(sAddr)) {
+                Address from = r.getFromAddress();
+                Function regFunc = getFunctionContaining(from);
+                out.println("  XREF from " + from + " in " + regFunc);
+
+                // Выводим 8 инструкций назад и 12 вперёд, чтобы точно захватить RVA целевой функции или глобальной переменной
+                Instruction inst = getInstructionAt(from);
+                for (int b = 0; b < 8 && inst != null && inst.getPrevious() != null; b++) {
+                    inst = inst.getPrevious();
+                }
+                for (int i = 0; i < 20 && inst != null; i++) {
+                    out.println("    " + inst.getAddress() + ": " + inst);
+                    // Пытаемся автоматически захватить целевую функцию из LEA RAX,[0x141...]
+                    if (inst.getMnemonicString().equals("LEA") && inst.toString().contains("RAX")) {
+                        Address target = inst.getAddress(1);
+                        if (target != null) {
+                            Function tf = getFunctionAt(target);
+                            if (tf != null && !tf.getName().contains("Reserve")) {
+                                foundFuncs.putIfAbsent(key + "_" + tf.getName(), tf);
+                            }
+                        }
+                    }
+                    inst = inst.getNext();
+                }
+            }
+        }
+
+        out.println("\n=== 2. DECOMPILED KEY FUNCTIONS ===");
+        for (Map.Entry<String, Function> fnEntry : foundFuncs.entrySet()) {
+            dumpFunction(ifc, out, fnEntry.getKey(), fnEntry.getValue());
+            // Также декомпилируем все прямые вызовы (CALLEE) внутри найденных функций, чтобы сразу получить GET_RESULT, REEL_TICK и PULL_CHECK
+            for (Function callee : fnEntry.getValue().getCalledFunctions(monitor)) {
+                long rva = callee.getEntryPoint().getOffset() - base;
+                // Фильтруем только модуль рыбалки (обычно RVA в диапазоне 0x1000000..0x2000000)
+                if (rva > 0x1000000L && rva < 0x2000000L) {
+                    dumpFunction(ifc, out, "CALLEE_OF_" + fnEntry.getKey(), callee);
+                    // И один уровень глубже (для PULL_CHECK / REEL_TICK внутри 0x1414c40b0)
+                    for (Function subCallee : callee.getCalledFunctions(monitor)) {
+                        long subRva = subCallee.getEntryPoint().getOffset() - base;
+                        if (subRva > 0x1000000L && subRva < 0x2000000L) {
+                            dumpFunction(ifc, out, "SUBCALLEE_OF_" + callee.getName(), subCallee);
+                        }
+                    }
+                }
+            }
+        }
+
+        out.close();
+        println("DONE! Report saved to: " + outPath);
+    }
+}
